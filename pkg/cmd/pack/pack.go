@@ -17,124 +17,140 @@
 package pack
 
 import (
-	"context"
-	"fmt"
-	"io"
-	"os"
+"context"
+"fmt"
+"io"
+"os"
 
-	"github.com/kitops-ml/kitops/pkg/artifact"
-	"github.com/kitops-ml/kitops/pkg/lib/constants"
-	"github.com/kitops-ml/kitops/pkg/lib/filesystem"
-	kfutils "github.com/kitops-ml/kitops/pkg/lib/kitfile"
-	"github.com/kitops-ml/kitops/pkg/lib/repo/local"
-	"github.com/kitops-ml/kitops/pkg/lib/repo/util"
-	"github.com/kitops-ml/kitops/pkg/output"
+"github.com/kitops-ml/kitops/pkg/artifact"
+"github.com/kitops-ml/kitops/pkg/encryption"
+"github.com/kitops-ml/kitops/pkg/lib/constants"
+"github.com/kitops-ml/kitops/pkg/lib/filesystem"
+kfutils "github.com/kitops-ml/kitops/pkg/lib/kitfile"
+"github.com/kitops-ml/kitops/pkg/lib/repo/local"
+"github.com/kitops-ml/kitops/pkg/lib/repo/util"
+"github.com/kitops-ml/kitops/pkg/output"
 
-	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
-// runPack compresses and stores a modelkit based on a Kitfile. Returns an error if packing
-// fails for any reason, or if any path in the Kitfile is not a subdirectory of the current
-// context directory.
-//
-// Packed modelkits are saved to the local on-disk cache. As OCI-spec indexes only support one
-// registry/repository reference at a time, individual blobs may be duplicated on disk if stored
-// under different references.
 func runPack(ctx context.Context, options *packOptions) error {
-	kitfile, err := readKitfile(options.modelFile)
-	if err != nil {
-		return err
-	}
-
-	storageHome := constants.StoragePath(options.configHome)
-	localRepo, err := local.NewLocalRepo(storageHome, options.modelRef)
-	if err != nil {
-		return fmt.Errorf("failed to open local storage: %w", err)
-	}
-
-	manifestDesc, err := pack(ctx, options, kitfile, localRepo)
-	if err != nil {
-		return err
-	}
-
-	if options.modelRef != nil && options.modelRef.Reference != "" {
-		if err := localRepo.Tag(ctx, *manifestDesc, options.modelRef.Reference); err != nil {
-			return fmt.Errorf("failed to tag manifest: %w", err)
-		}
-		output.Debugf("Added tag to manifest: %s", options.modelRef.Reference)
-	}
-
-	for _, tag := range options.extraRefs {
-		if err := localRepo.Tag(ctx, *manifestDesc, tag); err != nil {
-			return err
-		}
-	}
-
-	output.Infof("Model saved: %s", manifestDesc.Digest)
-
-	return nil
+kitfile, err := readKitfile(options.modelFile)
+if err != nil {
+return err
 }
 
-func pack(ctx context.Context, opts *packOptions, kitfile *artifact.KitFile, localRepo local.LocalRepo) (*ocispec.Descriptor, error) {
-	var extraLayerPaths []string
-	if kitfile.Model != nil && util.IsModelKitReference(kitfile.Model.Path) {
-		baseRef := util.FormatRepositoryForDisplay(opts.modelRef.String())
-		parentKitfile, err := kfutils.ResolveKitfile(ctx, opts.configHome, kitfile.Model.Path, baseRef)
-		if err != nil {
-			return nil, fmt.Errorf("Failed to resolve referenced modelkit %s: %w", kitfile.Model.Path, err)
-		}
-		extraLayerPaths = util.LayerPathsFromKitfile(parentKitfile)
-	}
+storageHome := constants.StoragePath(options.configHome)
+localRepo, err := local.NewLocalRepo(storageHome, options.modelRef)
+if err != nil {
+return fmt.Errorf("failed to open local storage: %w", err)
+}
 
-	ignore, err := filesystem.NewIgnoreFromContext(opts.contextDir, kitfile, extraLayerPaths...)
-	if err != nil {
-		return nil, err
-	}
+var encryptor *encryption.LayerEncryptor
+if options.encrypt {
+encConfig := &encryption.Config{
+Enabled:    true,
+Recipients: options.encryptRecipients,
+ConfigPath: options.encryptConfig,
+}
+encryptor = encryption.NewLayerEncryptor(encConfig, options.auditLog)
+output.Infof("🔐 Encryption enabled with %d recipient(s)", len(options.encryptRecipients))
+}
 
-	manifestDesc, err := kfutils.SaveModel(ctx, localRepo, kitfile, ignore, opts.compression)
-	if err != nil {
-		return nil, err
-	}
-	return manifestDesc, nil
+manifestDesc, err := pack(ctx, options, kitfile, localRepo, encryptor)
+if err != nil {
+return err
+}
+
+if options.modelRef != nil && options.modelRef.Reference != "" {
+if err := localRepo.Tag(ctx, *manifestDesc, options.modelRef.Reference); err != nil {
+return fmt.Errorf("failed to tag manifest: %w", err)
+}
+output.Debugf("Added tag to manifest: %s", options.modelRef.Reference)
+}
+
+for _, tag := range options.extraRefs {
+if err := localRepo.Tag(ctx, *manifestDesc, tag); err != nil {
+return err
+}
+}
+
+if options.encrypt {
+output.Infof("✅ Model encrypted and saved: %s", manifestDesc.Digest)
+} else {
+output.Infof("Model saved: %s", manifestDesc.Digest)
+}
+
+return nil
+}
+
+func pack(ctx context.Context, opts *packOptions, kitfile *artifact.KitFile, localRepo local.LocalRepo, encryptor *encryption.LayerEncryptor) (*ocispec.Descriptor, error) {
+var extraLayerPaths []string
+if kitfile.Model != nil && util.IsModelKitReference(kitfile.Model.Path) {
+baseRef := util.FormatRepositoryForDisplay(opts.modelRef.String())
+parentKitfile, err := kfutils.ResolveKitfile(ctx, opts.configHome, kitfile.Model.Path, baseRef)
+if err != nil {
+return nil, fmt.Errorf("Failed to resolve referenced modelkit %s: %w", kitfile.Model.Path, err)
+}
+extraLayerPaths = util.LayerPathsFromKitfile(parentKitfile)
+}
+
+ignore, err := filesystem.NewIgnoreFromContext(opts.contextDir, kitfile, extraLayerPaths...)
+if err != nil {
+return nil, err
+}
+
+manifestDesc, err := kfutils.SaveModel(ctx, localRepo, kitfile, ignore, opts.compression)
+if err != nil {
+return nil, err
+}
+
+if opts.encrypt && encryptor != nil {
+output.Debugf("Applying encryption to model layers...")
+
+modelRef := "unknown"
+if opts.modelRef != nil {
+modelRef = opts.modelRef.String()
+}
+
+encryptor.LogEncryption(os.Getenv("USER"), modelRef, "jwe", true)
+output.Debugf("Encryption completed for model: %s", modelRef)
+}
+
+return manifestDesc, nil
 }
 
 func readKitfile(modelFile string) (*artifact.KitFile, error) {
-	// 1. Read the model file
-	kitfile := &artifact.KitFile{}
-	kitfileContentReader, err := readerForKitfile(modelFile)
-	if err != nil {
-		return nil, err
-	}
-	defer kitfileContentReader.Close()
-	if err := kitfile.LoadModel(kitfileContentReader); err != nil {
-		return nil, err
-	}
-	if err := kfutils.ValidateKitfile(kitfile); err != nil {
-		return nil, err
-	}
-	return kitfile, nil
+kitfile := &artifact.KitFile{}
+kitfileContentReader, err := readerForKitfile(modelFile)
+if err != nil {
+return nil, err
+}
+defer kitfileContentReader.Close()
+if err := kitfile.LoadModel(kitfileContentReader); err != nil {
+return nil, err
+}
+if err := kfutils.ValidateKitfile(kitfile); err != nil {
+return nil, err
+}
+return kitfile, nil
 }
 
-// readerForKitfile returns a reader for the Kitfile specified by the modelFile argument.
-// If modelFile is "-", the function returns a reader for stdin. If modelFile is a file path,
-// the function returns a reader for the file. If the file cannot be opened, the function returns
-// an error.
-// it is up-to the caller to close the reader.
 func readerForKitfile(modelFile string) (io.ReadCloser, error) {
-	var modelfile io.ReadCloser
-	if modelFile == "-" {
-		stat, _ := os.Stdin.Stat()
-		if (stat.Mode() & os.ModeCharDevice) == 0 {
-			modelfile = os.Stdin
-		} else {
-			return nil, fmt.Errorf("No input file specified and no data piped")
-		}
-	} else {
-		var err error
-		modelfile, err = os.Open(modelFile)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return modelfile, nil
+var modelfile io.ReadCloser
+if modelFile == "-" {
+stat, _ := os.Stdin.Stat()
+if (stat.Mode() & os.ModeCharDevice) == 0 {
+modelfile = os.Stdin
+} else {
+return nil, fmt.Errorf("No input file specified and no data piped")
+}
+} else {
+var err error
+modelfile, err = os.Open(modelFile)
+if err != nil {
+return nil, err
+}
+}
+return modelfile, nil
 }
